@@ -48,3 +48,9 @@ slots.txt
 
 #Результаты марафона
 marathon.txt
+
+# Ключ DeepSeek
+deepseek.properties
+
+# Локальные копии примера
+deepseek.properties.local

@@ -21,6 +21,7 @@ import com.drivingSchool.app.storage.StudentRepository;
 import com.drivingSchool.app.forms.EnrollmentForm;
 import com.drivingSchool.app.tickets.Question;
 import com.drivingSchool.app.tickets.TicketService;
+import com.drivingSchool.app.ai.DeepSeekClient;
 
 public class TelegramBot extends TelegramLongPollingBot {
 
@@ -45,7 +46,9 @@ public class TelegramBot extends TelegramLongPollingBot {
     private enum BotState {
         IDLE,
         AWAITING_FORM,
-        AWAITING_SCHEDULE
+        AWAITING_SCHEDULE,
+        DISCUSSING,
+        AWAITING_QUESTION
     }
 
     private final java.util.Map<Long, BotState> states = new java.util.concurrent.ConcurrentHashMap<>();
@@ -64,6 +67,34 @@ public class TelegramBot extends TelegramLongPollingBot {
 
     private final TicketService tickets =
             new TicketService(java.nio.file.Path.of("data", "tickets"));
+
+    private final java.util.Map<Long, Discussion> discussions = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<Long, java.util.List<String>> freeChats = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<Long, java.util.List<Integer>> aiMessages = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final class Discussion {
+        private final int ticketNumber;
+        private final int questionIndex;
+        private final Question question;
+        private final java.util.List<String> history = new java.util.ArrayList<>();
+
+        private Discussion(int ticketNumber, int questionIndex, Question question) {
+            this.ticketNumber = ticketNumber;
+            this.questionIndex = questionIndex;
+            this.question = question;
+        }
+    }
+
+    private final DeepSeekClient ai = createAi();
+
+    private static DeepSeekClient createAi() {
+        try {
+            return new DeepSeekClient();
+        } catch (Exception error) {
+            System.out.println("ИИ недоступен: " + error.getMessage());
+            return null;
+        }
+    }
 
     private final List<String> slots;
 
@@ -206,6 +237,17 @@ public class TelegramBot extends TelegramLongPollingBot {
                 return;
             }
 
+            if (callData.equals("ai_finish")) {
+                this.finishDiscussion(callbackChatId, callbackQueryId);
+                return;
+            }
+
+            if (callData.startsWith("ai_discuss")) {
+                int questionIndex = Integer.parseInt(callData.substring("ai_discuss_".length()));
+                this.startDiscussion(callbackChatId, questionIndex, callbackQueryId);
+                return;
+            }
+
             if (callData.startsWith("ticket_") || callData.startsWith("again_")
                     || callData.startsWith("answer_") || callData.startsWith("next")
                     || callData.equals("tickets_menu")) {
@@ -269,8 +311,11 @@ public class TelegramBot extends TelegramLongPollingBot {
             return;
         }
 
-        if (update.hasMessage() && update.getMessage().hasText()) {
-            String text = update.getMessage().getText();
+        if (update.hasMessage() && (update.getMessage().hasText() || update.getMessage().hasPhoto())) {
+            String text = update.getMessage().hasText()
+                    ? update.getMessage().getText()
+                    : update.getMessage().getCaption() == null ? "" : update.getMessage().getCaption();
+            String photoBase64 = update.getMessage().hasPhoto() ? this.downloadPhoto(update.getMessage()) : null;
             long chatId = update.getMessage().getChatId();
             ui.setChatId(chatId);
 
@@ -302,6 +347,34 @@ public class TelegramBot extends TelegramLongPollingBot {
 
             if (text.equals("👤 Личный кабинет")) {
                 this.showProfile(chatId);
+                return;
+            }
+
+            if (text.equals("🤖 Спросить ИИ")) {
+                this.aiMessages.remove(chatId);
+                this.startFreeChat(chatId);
+                return;
+            }
+
+            if (this.state(chatId) == BotState.AWAITING_QUESTION) {
+                if (text.equals("/cancel")) {
+                    this.setState(chatId, BotState.IDLE);
+                    this.freeChats.remove(chatId);
+                    this.sendWithMainKeyboard(chatId, "❌ Вопрос отменён.");
+                } else {
+                    this.answerFreeQuestion(chatId, text, photoBase64);
+                }
+                return;
+            }
+
+            if (this.state(chatId) == BotState.DISCUSSING) {
+                if (text.equals("/cancel")) {
+                    this.setState(chatId, BotState.IDLE);
+                    this.discussions.remove(chatId);
+                    this.sendWithMainKeyboard(chatId, "❌ Обсуждение завершено.");
+                } else {
+                    this.continueDiscussion(chatId, text);
+                }
                 return;
             }
 
@@ -363,8 +436,12 @@ public class TelegramBot extends TelegramLongPollingBot {
         row.add(new KeyboardButton("👤 Личный кабинет"));
         row.add(new KeyboardButton("🏠 В главное меню"));
 
+        KeyboardRow aiRow = new KeyboardRow();
+        aiRow.add(new KeyboardButton("🤖 Спросить ИИ"));
+
         List<KeyboardRow> rows = new ArrayList<>();
         rows.add(row);
+        rows.add(aiRow);
 
         ReplyKeyboardMarkup keyboard = new ReplyKeyboardMarkup();
         keyboard.setResizeKeyboard(true);
@@ -401,16 +478,17 @@ public class TelegramBot extends TelegramLongPollingBot {
         }
     }
 
-    private void sendWithCancelKeyboard(long chatId, String text) {
+    private Integer sendWithCancelKeyboard(long chatId, String text) {
         SendMessage message = new SendMessage();
         message.setChatId(chatId);
         message.setText(text);
         message.setReplyMarkup(this.cancelKeyboard());
 
         try {
-            execute(message);
+            return execute(message).getMessageId();
         } catch (Exception error) {
             error.printStackTrace();
+            return null;
         }
     }
 
@@ -434,6 +512,8 @@ public class TelegramBot extends TelegramLongPollingBot {
 
     private void cancelCurrent(long chatId) {
         this.setState(chatId, BotState.IDLE);
+        this.discussions.remove(chatId);
+        this.freeChats.remove(chatId);
         this.tickets.finish(chatId);
         this.sendWithKeyboard(chatId, "❌ Действие отменено.", this.mainKeyboard());
     }
@@ -601,20 +681,265 @@ public class TelegramBot extends TelegramLongPollingBot {
             text.append("\n\n").append(question.explanation());
         }
 
-        InlineKeyboardButton next = new InlineKeyboardButton();
-        next.setText(run.finished() ? "📊 Результат" : "Далее ▶");
-        next.setCallbackData("next");
+        this.edit(chatId, messageId, text.toString(), this.answeredQuestionKeyboard(run));
+    }
+
+    private void startDiscussion(long chatId, int questionIndex, String callbackQueryId) {
+        AnswerCallbackQuery answer = new AnswerCallbackQuery();
+        answer.setCallbackQueryId(callbackQueryId);
+        try {
+            execute(answer);
+        } catch (Exception ignored) {
+        }
+
+        if (this.ai == null || !this.ai.isConfigured()) {
+            this.send(chatId, "🤖 ИИ недоступен: не настроен ключ.", null);
+            return;
+        }
+
+        TicketService.Run run = this.tickets.run(chatId);
+
+        if (run == null) {
+            this.send(chatId, "🤖 Билет уже закрыт. Откройте /tickets заново.", null);
+            return;
+        }
+
+        if (questionIndex < 0 || questionIndex >= run.ticket().size()) {
+            this.send(chatId, "🤖 Такого вопроса в билете нет.", null);
+            return;
+        }
+
+        Question question = run.ticket().questionAt(questionIndex);
+        Discussion discussion = new Discussion(run.ticket().number(), questionIndex + 1, question);
+        this.discussions.put(chatId, discussion);
+        this.setState(chatId, BotState.DISCUSSING);
+
+        StringBuilder text = new StringBuilder();
+        text.append("💬 Обсуждаем билет ").append(discussion.ticketNumber)
+                .append(", вопрос ").append(discussion.questionIndex).append("\n\n");
+        text.append(question.text()).append("\n\n");
+
+        for (int i = 0; i < question.options().size(); i++) {
+            text.append(i + 1).append(") ").append(question.options().get(i)).append("\n");
+        }
+
+        text.append("\n✅ Правильный ответ: ")
+                .append(question.correctIndex() + 1).append(") ")
+                .append(question.options().get(question.correctIndex()));
+
+        text.append("\n\nСпрашивайте — отвечу по этому вопросу.\nВыход: /cancel");
+
+        java.util.List<Integer> messages = new java.util.ArrayList<>();
+        this.aiMessages.put(chatId, messages);
+
+        Integer headerId = this.sendWithCancelKeyboard(chatId, text.toString());
+        messages.add(headerId);
+
+        if (question.imageUrl() != null && !question.imageUrl().isBlank()) {
+            Integer photoId = this.sendPhoto(chatId, question.imageUrl());
+            messages.add(photoId);
+        }
+    }
+
+    private void continueDiscussion(long chatId, String text) {
+        Discussion discussion = this.discussions.get(chatId);
+
+        if (discussion == null) {
+            this.setState(chatId, BotState.IDLE);
+            this.send(chatId, "!Обсуждение потеряно. Откройте /tickets заново.", null);
+            return;
+        }
+
+        //Тема уже задана билетом
+        if (!this.ai.acceptsQuestion(text, false)) {
+            this.send(chatId, "🤖 Я отвечаю только на вопросы про ПДД и вождение.", null);
+            return;
+        }
+
+        Integer placeholder = this.send(chatId, "Думаю…", null);
+
+        Question question = discussion.question;
+        boolean sendImage = discussion.history.isEmpty();
+
+        this.trackMessage(chatId, placeholder);
+
+        Thread worker = new Thread(() -> {
+            try {
+                String reply = this.ai.discuss(question, discussion.history, text, sendImage);
+                discussion.history.add(text);
+                discussion.history.add(reply);
+                this.edit(chatId, placeholder, "🤖 " + reply, this.finishKeyboard());
+            } catch (Exception error) {
+                this.edit(chatId, placeholder, "🤖 Ошибка: " + error.getMessage(), this.finishKeyboard());
+            }
+        });
+
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private void startFreeChat(long chatId) {
+        if (this.ai == null || !this.ai.isConfigured()) {
+            this.send(chatId, "🤖 ИИ недоступен: не настроен ключ.", null);
+            return;
+        }
+
+        this.setState(chatId, BotState.AWAITING_QUESTION);
+        this.freeChats.put(chatId, new java.util.ArrayList<>());
+
+        this.sendWithCancelKeyboard(chatId,
+                "🤖 Спрашивайте что угодно про ПДД, вождение и автошколу.\n"
+                        + "Выход: /cancel");
+    }
+
+    private void answerFreeQuestion(long chatId, String text, String photoBase64) {
+        if (!this.ai.acceptsQuestion(text, true)) {
+            this.send(chatId, "🤖 Я отвечаю только на вопросы про ПДД и вождение.", null);
+            return;
+        }
+
+        java.util.List<String> history = this.freeChats.computeIfAbsent(chatId, key -> new java.util.ArrayList<>());
+        Integer placeholder = this.send(chatId, "🤖 Думаю…", null);
+
+        this.trackMessage(chatId, placeholder);
+        Thread worker = new Thread(() -> {
+            try {
+                String reply = this.ai.freeChat(history, text, photoBase64);
+                history.add(text);
+                history.add(reply);
+                this.edit(chatId, placeholder, "🤖 " + reply, this.finishKeyboard());
+            } catch (Exception error) {
+                this.edit(chatId, placeholder, "🤖 Ошибка: " + error.getMessage(), this.finishKeyboard());
+            }
+        });
+
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    private Integer sendPhoto(long chatId, String photoUrl) {
+        org.telegram.telegrambots.meta.api.methods.send.SendPhoto photo =
+                new org.telegram.telegrambots.meta.api.methods.send.SendPhoto();
+        photo.setChatId(chatId);
+        photo.setPhoto(new org.telegram.telegrambots.meta.api.objects.InputFile(photoUrl));
+
+        try {
+            return execute(photo).getMessageId();
+        } catch (Exception error) {
+            System.out.println("Не удалось отправить картинку: " + error.getMessage());
+            return null;
+        }
+    }
+
+    private void trackMessage(long chatId, Integer messageId) {
+        if (messageId == null) {
+            return;
+        }
+
+        this.aiMessages.computeIfAbsent(chatId, key -> new java.util.ArrayList<>()).add(messageId);
+    }
+
+    private InlineKeyboardMarkup finishKeyboard() {
+        InlineKeyboardButton finish = new InlineKeyboardButton();
+        finish.setText("🏁 Закончить обсуждение");
+        finish.setCallbackData("ai_finish");
 
         List<InlineKeyboardButton> row = new ArrayList<>();
-        row.add(next);
+        row.add(finish);
 
         List<List<InlineKeyboardButton>> keyboard = new ArrayList<>();
         keyboard.add(row);
 
         InlineKeyboardMarkup markup = new InlineKeyboardMarkup();
         markup.setKeyboard(keyboard);
+        return markup;
+    }
 
-        this.edit(chatId, messageId, text.toString(), markup);
+    private void deleteMessage(long chatId, Integer messageId) {
+        if (messageId == null) {
+            return;
+        }
+
+        org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage delete =
+                new org.telegram.telegrambots.meta.api.methods.updatingmessages.DeleteMessage();
+        delete.setChatId(chatId);
+        delete.setMessageId(messageId);
+
+        try {
+            execute(delete);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void finishDiscussion(long chatId, String callbackQueryId) {
+        AnswerCallbackQuery answer = new AnswerCallbackQuery();
+        answer.setCallbackQueryId(callbackQueryId);
+        try {
+            execute(answer);
+        } catch (Exception ignored) {
+        }
+
+        boolean deleteMode = this.ai != null && "delete".equalsIgnoreCase(this.ai.chatMode());
+
+        if (deleteMode) {
+            java.util.List<Integer> messages = this.aiMessages.get(chatId);
+
+            if (messages != null) {
+                for (Integer messageId : messages) {
+                    this.deleteMessage(chatId, messageId);
+                }
+            }
+        }
+
+        this.aiMessages.remove(chatId);
+        this.discussions.remove(chatId);
+        this.freeChats.remove(chatId);
+        this.setState(chatId, BotState.IDLE);
+
+        this.sendWithMainKeyboard(chatId, "🏁 Обсуждение завершено.");
+    }
+
+    private String answeredQuestionText(TicketService.Run run, Question question) {
+        StringBuilder text = new StringBuilder();
+        text.append("📚 Билет ").append(run.ticket().number())
+                .append(", вопрос ").append(run.index())
+                .append(" из ").append(run.ticket().size()).append("\n\n");
+        text.append(question.text()).append("\n\n");
+
+        for (int i = 0; i < question.options().size(); i++) {
+            text.append(i + 1).append(") ").append(question.options().get(i)).append("\n");
+        }
+
+        text.append("\n✅ Правильный ответ: ")
+                .append(question.correctIndex() + 1).append(") ")
+                .append(question.options().get(question.correctIndex()));
+
+        if (question.explanation() != null && !question.explanation().isBlank()) {
+            text.append("\n\n").append(question.explanation());
+        }
+
+        return text.toString();
+    }
+
+    private InlineKeyboardMarkup answeredQuestionKeyboard(TicketService.Run run) {
+        InlineKeyboardButton next = new InlineKeyboardButton();
+        next.setText(run.finished() ? "📊 Результат" : "Далее ▶");
+        next.setCallbackData("next");
+
+        InlineKeyboardButton discuss = new InlineKeyboardButton();
+        discuss.setText("💬 Обсудить с ИИ");
+        discuss.setCallbackData("ai_discuss_" + (run.index() - 1));
+
+        List<InlineKeyboardButton> row = new ArrayList<>();
+        row.add(next);
+        row.add(discuss);
+
+        List<List<InlineKeyboardButton>> keyboard = new ArrayList<>();
+        keyboard.add(row);
+
+        InlineKeyboardMarkup markup = new InlineKeyboardMarkup();
+        markup.setKeyboard(keyboard);
+        return markup;
     }
 
     private void nextQuestion(long chatId, Integer messageId) {
@@ -719,7 +1044,7 @@ public class TelegramBot extends TelegramLongPollingBot {
         this.send(chatId, text, markup);
     }
 
-    private void send(long chatId, String text, InlineKeyboardMarkup markup) {
+    private Integer send(long chatId, String text, InlineKeyboardMarkup markup) {
         SendMessage message = new SendMessage();
         message.setChatId(chatId);
         message.setText(text);
@@ -729,9 +1054,10 @@ public class TelegramBot extends TelegramLongPollingBot {
         }
 
         try {
-            this.execute(message);
+            return this.execute(message).getMessageId();
         } catch (Exception error) {
             error.printStackTrace();
+            return null;
         }
     }
 
@@ -960,5 +1286,32 @@ public class TelegramBot extends TelegramLongPollingBot {
 
     public long getAdminId() {
         return adminId;
+    }
+
+    private String downloadPhoto(org.telegram.telegrambots.meta.api.objects.Message message) {
+        try {
+            java.util.List<org.telegram.telegrambots.meta.api.objects.PhotoSize> sizes = message.getPhoto();
+            org.telegram.telegrambots.meta.api.objects.PhotoSize largest = sizes.get(sizes.size() - 1);
+
+            org.telegram.telegrambots.meta.api.methods.GetFile getFile =
+                    new org.telegram.telegrambots.meta.api.methods.GetFile();
+            getFile.setFileId(largest.getFileId());
+
+            org.telegram.telegrambots.meta.api.objects.File file = this.execute(getFile);
+            String url = "https://api.telegram.org/file/bot" + this.token + "/" + file.getFilePath();
+
+            java.net.http.HttpResponse<byte[]> response = java.net.http.HttpClient.newHttpClient().send(
+                    java.net.http.HttpRequest.newBuilder().uri(java.net.URI.create(url)).build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+
+            if (response.statusCode() != 200) {
+                return null;
+            }
+
+            return "data:image/jpeg;base64," + java.util.Base64.getEncoder().encodeToString(response.body());
+        } catch (Exception error) {
+            System.out.println("Не удалось скачать фото: " + error.getMessage());
+            return null;
+        }
     }
 }

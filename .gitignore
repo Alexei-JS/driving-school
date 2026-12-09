@@ -51,3 +51,6 @@ marathon.txt
 
 # Ключ DeepSeek
 deepseek.properties
+
+# Локальные копии примера
+deepseek.properties.local

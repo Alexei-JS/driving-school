@@ -1,0 +1,18 @@
+# Пример deepseek.properties
+
+# Ключ доступа к шлюзу LLM
+deepseek.api_key=ВАШ_КЛЮЧ
+
+# Адрес OpenAI-совместимого эндпоинта (POST, путь /chat/completions)
+deepseek.url=https://dsh.mass-ai.ru/api/llm/v1/chat/completions
+
+# Имя модели. deepseek-flash поддерживает текст и изображения
+deepseek.model=deepseek-flash
+
+# Потолок длины ответа в токенах
+deepseek.max_tokens=2500
+
+# Что делать с сообщениями обсуждения при нажатии «Закончить обсуждение»:
+#   edit   — оставить в чате
+#   delete — удалить сообщения бота
+deepseek.chat_mode=edit

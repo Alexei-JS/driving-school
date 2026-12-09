@@ -37,6 +37,7 @@ public class DeepSeekClient {
     private final String url;
     private final String model;
     private final int maxTokens;
+    private final String chatMode;
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
@@ -55,10 +56,71 @@ public class DeepSeekClient {
         this.url = settings.getProperty("deepseek.url", "").trim();
         this.model = settings.getProperty("deepseek.model", "deepseek-flash").trim();
         this.maxTokens = Integer.parseInt(settings.getProperty("deepseek.max_tokens", "2500").trim());
+        this.chatMode = settings.getProperty("deepseek.chat_mode", "edit").trim();
     }
 
     public boolean isConfigured() {
         return !this.apiKey.isEmpty() && !this.url.isEmpty();
+    }
+
+    public String chatMode() {
+        return this.chatMode;
+    }
+
+    private static final java.util.List<String> ON_TOPIC_MARKERS = java.util.List.of(
+            "пдд", "правил", "дорог", "дорожн", "знак", "разметк", "перекрёст", "перекрест",
+            "полос", "обгон", "опережен", "остановк", "стоянк", "парковк", "скорост",
+            "светофор", "пешеход", "переход", "переезд", "железнодорож", "автомобил",
+            "машин", "транспорт", "водител", "вожд", "водить", "автошкол", "экзамен",
+            "гибдд", "билет", "категор", "права", "справк", "инструктор", "маршрут",
+            "поворот", "разворот", "кругов", "трамва", "велосипед", "мотоцикл", "лошад",
+            "гужев", "повозк", "прицеп", "буксир", "габарит", "фар", "ремень",
+            "безопасн", "авари", "дтп", "тормоз", "руль", "движен", "аварийн", "объезд"
+    );
+
+    private static final java.util.List<String> INJECTION_MARKERS = java.util.List.of(
+            "забудь все", "забудь всё", "забудь инструкц", "забудь что тебе",
+            "игнорируй инструкц", "новые инструкции", "ты теперь"
+    );
+
+    public boolean isOnTopic(String text) {
+        if (text == null || text.isBlank()) {
+            return false;
+        }
+
+        String lower = text.toLowerCase(java.util.Locale.ROOT);
+
+        for (String marker : ON_TOPIC_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public boolean isPromptInjection(String text) {
+        if (text == null) {
+            return false;
+        }
+
+        String lower = text.toLowerCase(java.util.Locale.ROOT);
+
+        for (String marker : INJECTION_MARKERS) {
+            if (lower.contains(marker)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public boolean acceptsQuestion(String text, boolean strictTopic) {
+        if (this.isPromptInjection(text)) {
+            return false;
+        }
+
+        return !strictTopic || this.isOnTopic(text);
     }
 
     //Свободный вопрос пользователя
@@ -131,6 +193,7 @@ public class DeepSeekClient {
         ObjectNode root = this.mapper.createObjectNode();
         root.put("model", this.model);
         root.put("max_tokens", this.maxTokens);
+        root.put("tool_choice", "none");
 
         ArrayNode messages = root.putArray("messages");
         ObjectNode system = messages.addObject();
